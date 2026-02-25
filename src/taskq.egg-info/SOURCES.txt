@@ -1,0 +1,9 @@
+pyproject.toml
+src/taskq/__init__.py
+src/taskq/config.py
+src/taskq.egg-info/PKG-INFO
+src/taskq.egg-info/SOURCES.txt
+src/taskq.egg-info/dependency_links.txt
+src/taskq.egg-info/entry_points.txt
+src/taskq.egg-info/requires.txt
+src/taskq.egg-info/top_level.txt

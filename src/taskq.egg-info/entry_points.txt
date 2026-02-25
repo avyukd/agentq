@@ -1,0 +1,3 @@
+[console_scripts]
+taskq = taskq.cli:app_main
+taskqd = taskq.daemon:main
