@@ -5,8 +5,25 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "taskq"
 version = "0.1.0"
+description = "Local quota-aware agent scheduler for CLI-based AI tools"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.13"
 dependencies = ["typer>=0.15", "pyyaml>=6.0"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://github.com/avyukd/taskq"
+Repository = "https://github.com/avyukd/taskq"
+Issues = "https://github.com/avyukd/taskq/issues"
 
 [project.scripts]
 taskq = "taskq.cli:app_main"

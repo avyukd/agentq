@@ -12,7 +12,7 @@ It is designed to:
 
 - Persist tasks locally
 - Schedule tasks based on priority and scheduling class
-- Track token usage accurately
+- Track cost and token usage per run
 - Drain weekly quota efficiently
 - Run continuously as a global OS-level service
 - Provide a clean, scriptable CLI
@@ -55,13 +55,13 @@ Subprocess-based agent execution
 # 4. Technology Stack
 
 ## Language
-Python (entire v1 implemented in Python)
+Python 3.13+ (entire v1 implemented in Python)
 
-## Core Components
+## Core Dependencies
 - `sqlite3` (built-in)
-- `argparse` or `typer` (CLI)
+- `typer` (CLI framework)
+- `pyyaml` (config loading)
 - `subprocess` (agent invocation)
-- `threading` or simple loop
 - `datetime`/`time` for scheduling
 
 ## Why Python?
@@ -70,194 +70,139 @@ Python (entire v1 implemented in Python)
 - No compilation step
 - Easy CLI packaging
 
-Future rewrite in Go is possible but unnecessary for v1.
-
 ---
 
 # 5. Installation Model
 
-## 5.1 Python Packaging
-
-### Project Layout
-
-```
-taskq/
-├── taskq/
-│   ├── __init__.py
-│   ├── cli.py
-│   ├── daemon.py
-│   ├── scheduler.py
-│   ├── executor.py
-│   ├── quota.py
-│   └── db.py
-└── pyproject.toml
-```
-
-### pyproject.toml
-
-```toml
-[project]
-name = "taskq"
-version = "0.1.0"
-
-[project.scripts]
-taskq = "taskq.cli:main"
-taskqd = "taskq.daemon:main"
-```
-
-### Install Globally
+## 5.1 Homebrew (preferred)
 
 ```bash
-pip install .
-```
-
-Provides:
-- `taskq` (CLI)
-- `taskqd` (daemon)
-
-If installed outside a virtual environment, binaries are globally accessible.
-
-## 5.2 System-Level Service (macOS)
-
-Database location:
-```
-~/.taskq/taskq.db
-```
-
-LaunchAgent Location:
-```
-~/Library/LaunchAgents/com.taskq.daemon.plist
-```
-
-### Example LaunchAgent
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN">
-<plist version="1.0">
-  <dict>
-    <key>Label</key>
-    <string>com.taskq.daemon</string>
-
-    <key>ProgramArguments</key>
-    <array>
-      <string>/usr/local/bin/taskqd</string>
-    </array>
-
-    <key>RunAtLoad</key>
-    <true/>
-
-    <key>KeepAlive</key>
-    <true/>
-
-    <key>StandardOutPath</key>
-    <string>/tmp/taskq.log</string>
-
-    <key>StandardErrorPath</key>
-    <string>/tmp/taskq.err</string>
-  </dict>
-</plist>
-```
-
-Load:
-```bash
-launchctl load ~/Library/LaunchAgents/com.taskq.daemon.plist
-```
-
-Unload:
-```bash
-launchctl unload ~/Library/LaunchAgents/com.taskq.daemon.plist
-```
-
-## 5.3 Stretch Goal: Homebrew Installation
-
-Target UX:
-```bash
+brew tap avyukd/taskq
 brew install taskq
 brew services start taskq
 ```
 
-Requirements:
-- Homebrew formula
-- Automatic installation of LaunchAgent
-- Integration with `brew services`
-- Optionally ship as prebuilt binary (via pyinstaller)
+Homebrew formula lives in `homebrew/Formula/taskq.rb`. Uses `virtualenv_install_with_resources` to install Python deps in isolation. The `service` block integrates with `brew services` for daemon management.
+
+## 5.2 pipx
+
+```bash
+pipx install taskq
+```
+
+## 5.3 pip
+
+```bash
+pip install taskq
+```
+
+## 5.4 Project Layout
+
+```
+agentq/
+├── pyproject.toml
+├── spec.md
+├── README.md
+├── LICENSE
+├── homebrew/
+│   └── Formula/
+│       └── taskq.rb
+└── src/
+    └── taskq/
+        ├── __init__.py
+        ├── cli.py
+        ├── config.py
+        ├── daemon.py
+        ├── db.py
+        ├── executor.py
+        ├── launchctl.py
+        ├── models.py
+        ├── quota.py
+        └── scheduler.py
+```
+
+### Entry Points
+
+```toml
+[project.scripts]
+taskq = "taskq.cli:app_main"
+taskqd = "taskq.daemon:main"
+```
+
+## 5.5 System-Level Service (macOS)
+
+Managed via `taskq daemon start/stop/status`, which installs/uninstalls a macOS LaunchAgent at:
+
+```
+~/Library/LaunchAgents/com.taskq.daemon.plist
+```
+
+When installed via Homebrew, `brew services start taskq` handles this instead.
 
 ---
 
 # 6. Storage Schema
 
-Database path:
-```
-~/.taskq/taskq.db
-```
+Database path: `~/.taskq/taskq.db`
+
+Uses hand-rolled migrations via a `_schema_version` table. No ORM — raw `sqlite3` with WAL mode and foreign keys enabled.
 
 ## 6.1 Tasks Table
 
 ```sql
 CREATE TABLE tasks (
     id TEXT PRIMARY KEY,
-    status TEXT NOT NULL,                  -- queued | running | done | failed | cancelled
+    status TEXT NOT NULL DEFAULT 'queued',
     priority INTEGER NOT NULL DEFAULT 0,
-    scheduling_class TEXT NOT NULL,        -- interactive | batch | latent
-    agent_type TEXT NOT NULL,              -- claude
+    scheduling_class TEXT NOT NULL DEFAULT 'batch',
+    agent_type TEXT NOT NULL DEFAULT 'claude',
 
     working_dir TEXT NOT NULL,
     prompt TEXT NOT NULL,
     agent_flags TEXT,                      -- JSON array of CLI flags
 
-    estimated_tokens INTEGER,
-    actual_tokens INTEGER,
+    estimated_cost_usd REAL,              -- optional, used for scheduling
+    actual_cost_usd REAL,                 -- filled after completion
 
-    earliest_start TIMESTAMP,
-    deadline TIMESTAMP,
+    earliest_start TEXT,                   -- ISO 8601
+    deadline TEXT,                         -- ISO 8601
 
-    attempts INTEGER DEFAULT 0,
-    max_retries INTEGER DEFAULT 3,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
     last_error TEXT,
 
-    max_concurrent INTEGER DEFAULT 1,     -- futureproofing: concurrency slot limit
-
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    started_at TIMESTAMP,
-    finished_at TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    started_at TEXT,
+    finished_at TEXT
 );
 ```
 
 ## 6.2 Task Runs Table
 
+Each execution attempt is recorded with full cost and token metrics from Claude CLI's JSON output.
+
 ```sql
 CREATE TABLE task_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id TEXT NOT NULL,
-    started_at TIMESTAMP,
-    finished_at TIMESTAMP,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    started_at TEXT,
+    finished_at TEXT,
     exit_code INTEGER,
-    tokens_used INTEGER,
-    estimated_input_tokens INTEGER,
-    estimated_output_tokens INTEGER,
-    quota_usage_start REAL,               -- /usage snapshot before run
-    quota_usage_end REAL,                 -- /usage snapshot after run
-    quota_delta REAL,                     -- derived: end - start
-    stdout_path TEXT,                     -- path to log file
-    stderr_path TEXT,                     -- path to log file
-    FOREIGN KEY (task_id) REFERENCES tasks(id)
+    cost_usd REAL,                        -- from total_cost_usd (estimated on subscription plans)
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_creation_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    num_turns INTEGER,
+    duration_ms INTEGER,
+    session_id TEXT,
+    result_subtype TEXT,                   -- success | error_max_turns | error_max_budget_usd | error_during_execution | parse_error
+    stdout_path TEXT,                      -- path to log file
+    stderr_path TEXT                       -- path to log file
 );
 ```
 
-## 6.3 Quota Snapshots Table
-
-```sql
-CREATE TABLE quota_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    captured_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    source TEXT NOT NULL,                 -- 'usage_command' | 'estimated'
-    raw_output TEXT,                      -- raw /usage output for debugging
-    tokens_used REAL,
-    tokens_limit REAL,
-    pct_used REAL
-);
-```
+**Note:** The `quota_snapshots` table from the original spec was dropped. There is no `/usage` command in Claude CLI to snapshot from. Quota is tracked by summing `cost_usd` from `task_runs`.
 
 ---
 
@@ -266,16 +211,16 @@ CREATE TABLE quota_snapshots (
 Each task contains:
 
 - `id` (UUID)
-- `priority` (int)
+- `priority` (int, higher = runs first)
 - `scheduling_class` (interactive | batch | latent)
 - `agent_type` (claude)
-- `working_dir`
+- `working_dir` (absolute path)
 - `prompt` (stored inline)
-- `agent_flags` (optional, JSON array)
-- `estimated_tokens` (recommended)
-- `max_retries`
-- `earliest_start` (optional)
-- `deadline` (optional)
+- `agent_flags` (optional, JSON array of extra CLI flags)
+- `estimated_cost_usd` (optional, used for scheduling decisions)
+- `max_retries` (default 3)
+- `earliest_start` (optional, ISO 8601)
+- `deadline` (optional, ISO 8601)
 
 ---
 
@@ -301,6 +246,7 @@ A task is eligible if:
 **latent**
 - Only consume leftover quota
 - Intended for end-of-week quota drain
+- Requires `estimated_cost_usd` to be set (tasks without cost estimates are skipped)
 
 ## 8.3 Ordering
 
@@ -315,93 +261,105 @@ Within each class:
 
 ## 8.4 Capacity Constraint
 
-Let: `remaining_quota_tokens`
-
 A task is runnable if:
 ```
-estimated_tokens <= remaining_quota_tokens
+estimated_cost_usd <= remaining_budget_usd
 ```
 
-If `estimated_tokens` is null:
-- Allow only in interactive or batch
-- Not allowed in latent by default
+If `estimated_cost_usd` is null:
+- Allowed in interactive or batch (unknown cost accepted)
+- Not allowed in latent (too risky)
+
+If `weekly_budget_usd` is null (uncapped): all tasks are runnable.
 
 ## 8.5 Scheduling Strategy
 
 Greedy selection:
-1. Iterate ordered tasks
-2. Run first task that fits remaining quota
-3. Continue until quota exhausted
-
-Optional enhancement:
-- Skip oversized task and try smaller tasks
-- Prevent starvation via priority aging (future)
+1. Iterate ordered eligible tasks
+2. Run first task that fits remaining budget
+3. Continue until budget exhausted or no eligible tasks
 
 ---
 
 # 9. Quota Model
 
-Weekly quota defined as: `weekly_limit_tokens`
+**Unit: US dollars.** Claude CLI reports `total_cost_usd` in its JSON output. On subscription plans, this is a calculated estimate based on token usage and model pricing — not an actual bill. It is the best available proxy for consumption.
 
-Tokens used this week:
+Weekly budget defined as: `weekly_budget_usd` (configurable, default: unlimited)
+
+Cost used this week:
 ```sql
-SUM(task_runs.tokens_used WHERE started_at within current week)
+SELECT COALESCE(SUM(cost_usd), 0.0) FROM task_runs WHERE started_at >= <monday_00:00_utc>
 ```
 
 Remaining:
 ```
-remaining_quota_tokens = weekly_limit_tokens - tokens_used_this_week
+remaining_budget_usd = weekly_budget_usd - cost_used_this_week
 ```
 
-Estimated tokens used only for scheduling decisions.
-Actual tokens recorded post-run.
-
-Quota can be informed by:
-- `/usage` command snapshots (preferred, captures real API-level usage)
-- Token estimation from input/output sizes (fallback)
+All metrics are tracked per run for future heuristic tuning:
+- `cost_usd` — estimated dollar cost
+- `input_tokens`, `output_tokens` — token counts
+- `cache_creation_tokens`, `cache_read_tokens` — cache metrics
+- `num_turns` — agent turns
+- `duration_ms` — wall clock time
 
 ---
 
 # 10. Execution Model
 
-Daemon constructs:
+Daemon invokes Claude CLI as a subprocess:
 ```bash
-claude --dangerously-skip-permissions \
-  -p "<prompt>" \
+<claude_binary> -p "<prompt>" \
   --output-format json \
-  --max-turns 50
+  --dangerously-skip-permissions \
+  [additional agent_flags...]
 ```
+
+**Key details:**
+- Working directory is set via subprocess `cwd=` parameter (no `--working-dir` flag exists)
+- Claude binary path is auto-detected: checks PATH, then `~/.local/bin/claude`, then `/usr/local/bin/claude`. Configurable via `agent.claude_binary`.
+- Output is a single JSON blob with `total_cost_usd`, `usage` (token breakdown), `num_turns`, `duration_ms`, `session_id`, `subtype`
+- `--output-format stream-json` is NOT used due to a known bug where the final result event may not arrive
 
 Execution requirements:
 - subprocess invocation from `working_dir`
-- timeout enforcement
+- timeout enforcement (`task_timeout` config, default 3600s)
 - stdout/stderr capture to log files (`~/.taskq/logs/<task_id>/<run_id>.{stdout,stderr}`)
 - exit code capture
-- token usage extraction (estimated + quota snapshot)
+- JSON result parsing with graceful fallback for malformed output
 - atomic DB update
 
 On completion:
-1. Insert into `task_runs`
-2. Update `tasks.actual_tokens`
-3. Transition status
-4. Capture `/usage` snapshot
+1. Insert into `task_runs` with all metrics
+2. Update `tasks.actual_cost_usd`
+3. Transition status to `done` or handle failure
 
 ---
 
 # 11. Daemon Behavior
 
-Loop interval: 30–60 seconds (configurable)
+Loop interval: configurable (default 30 seconds)
 
 Per loop:
-1. Compute remaining quota
-2. Fetch eligible tasks
-3. Order by scheduling policy
-4. Select runnable task
-5. Execute one task
+1. Select next eligible task (greedy scheduler)
+2. If none, sleep
+3. Transition task to `running`, increment `attempts`
+4. Create `task_runs` record
+5. Execute via subprocess
 6. Record results
-7. Sleep
+7. Transition to `done` or handle failure
+8. Sleep
 
-Single-threaded execution in v1. Schema supports `max_concurrent` for future parallel execution.
+Single-threaded execution in v1.
+
+On startup:
+- Re-queue any tasks stuck in `running` state (daemon restart recovery)
+- Write PID file to `~/.taskq/taskqd.pid`
+
+On shutdown (SIGTERM/SIGINT):
+- Clean up PID file
+- Close DB connection
 
 ---
 
@@ -418,9 +376,6 @@ running → cancelled
 
 No silent transitions.
 
-On daemon restart:
-- Running tasks older than threshold marked failed or re-queued (configurable).
-
 ---
 
 # 13. CLI Interface
@@ -428,14 +383,19 @@ On daemon restart:
 ### Enqueue
 ```bash
 taskq enqueue \
+  --prompt "refactor the auth module" \
+  --working-dir ~/projects/myapp \
   --priority 5 \
-  --class latent \
-  --agent claude \
-  --estimated-tokens 200000 \
-  --working-dir ./8k-scanner \
-  --prompt-file prompt.txt \
-  --agent-flag "--dangerously-skip-permissions"
+  --class interactive \
+  --estimated-cost 0.50 \
+  --agent-flag "--max-turns" --agent-flag "20"
 ```
+
+Or from a file:
+```bash
+taskq enqueue --prompt-file prompt.txt --working-dir .
+```
+
 Returns:
 ```
 task_id: <uuid>
@@ -444,12 +404,16 @@ task_id: <uuid>
 ### List
 ```bash
 taskq list
+taskq list --status queued
+taskq list --class latent
 ```
 
 ### Status
 ```bash
-taskq status <id>
+taskq status <id>       # supports prefix matching
 ```
+
+Shows task details + all run history with cost/token breakdowns.
 
 ### Logs
 ```bash
@@ -476,16 +440,15 @@ taskq delete <id>
 taskq quota
 ```
 Outputs:
-- weekly limit
-- tokens used
-- tokens remaining
-- last `/usage` snapshot time
+- weekly budget
+- cost used this week
+- remaining budget
 
 ### Daemon Control
 ```bash
-taskq daemon start           # start daemon (or install LaunchAgent)
-taskq daemon stop            # stop daemon
-taskq daemon status          # check if daemon is running
+taskq daemon start           # install and start LaunchAgent
+taskq daemon stop            # stop and uninstall LaunchAgent
+taskq daemon status          # check if daemon is running + PID
 ```
 
 ---
@@ -503,7 +466,7 @@ daemon:
   task_timeout: 3600         # max seconds per task execution
 
 quota:
-  weekly_limit_tokens: null  # null = infer from /usage; set to override
+  weekly_budget_usd: null    # null = unlimited; set to cap weekly spend
 
 scheduling:
   default_class: batch
@@ -512,7 +475,7 @@ scheduling:
 
 agent:
   default_type: claude
-  claude_binary: claude      # path to claude CLI
+  claude_binary: ""          # auto-detected if empty
 ```
 
 ---
@@ -521,17 +484,30 @@ agent:
 
 On failure:
 1. `attempts += 1`
-2. Exponential backoff
-3. `earliest_start` updated
+2. Exponential backoff: `2^attempts * 30` seconds
+3. `earliest_start` updated to backoff time
+4. Task transitions back to `queued`
 
 If `attempts >= max_retries`:
 - `status = failed`
+- `last_error` populated with error details
 
 No infinite retries.
 
 ---
 
-# 16. Non-Goals (v1)
+# 16. Data Storage
+
+All data lives locally:
+
+- **Database:** `~/.taskq/taskq.db` (SQLite, WAL mode)
+- **Logs:** `~/.taskq/logs/<task_id>/<run_id>.{stdout,stderr}`
+- **Config:** `~/.taskq/config.yaml`
+- **Daemon PID:** `~/.taskq/taskqd.pid`
+
+---
+
+# 17. Non-Goals (v1)
 
 - Distributed workers
 - Multi-machine coordination
@@ -539,20 +515,19 @@ No infinite retries.
 - Multi-agent orchestration
 - Optimal knapsack solver
 - Web UI
-- Parallel task execution (schema supports it, v1 doesn't implement it)
+- Parallel task execution
 
 ---
 
-# 17. Stretch Goals
+# 18. Stretch Goals
 
-- Homebrew installation
-- Multi-agent support
+- Multi-agent support (not just Claude)
 - Token-aware value optimization
-- Parallel execution
+- Parallel execution (schema supports it)
 - Task dependency graph
 - REST API
 - Web dashboard
-- Starvation prevention
+- Starvation prevention (priority aging)
 - Adaptive burn-rate smoothing
 - Agent plugin abstraction layer
 

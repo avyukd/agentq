@@ -30,7 +30,7 @@ class SchedulingConfig:
 @dataclass
 class AgentConfig:
     default_type: str = "claude"
-    claude_binary: str = "claude"
+    claude_binary: str = ""  # resolved at runtime if empty
 
 
 @dataclass
@@ -41,17 +41,39 @@ class Config:
     agent: AgentConfig = field(default_factory=AgentConfig)
 
 
+def _resolve_claude_binary(configured: str) -> str:
+    """Resolve claude binary path. Checks common locations if not configured."""
+    if configured:
+        return configured
+    import shutil
+    # Check PATH first
+    found = shutil.which("claude")
+    if found:
+        return found
+    # Common install locations
+    for candidate in [
+        Path.home() / ".local" / "bin" / "claude",
+        Path("/usr/local/bin/claude"),
+    ]:
+        if candidate.exists():
+            return str(candidate)
+    return "claude"  # fallback, will fail with a clear error
+
+
 def load_config() -> Config:
     """Load config from ~/.taskq/config.yaml, falling back to defaults."""
     if not CONFIG_PATH.exists():
-        return Config()
-    raw = yaml.safe_load(CONFIG_PATH.read_text()) or {}
-    return Config(
-        daemon=DaemonConfig(**raw.get("daemon", {})),
-        quota=QuotaConfig(**raw.get("quota", {})),
-        scheduling=SchedulingConfig(**raw.get("scheduling", {})),
-        agent=AgentConfig(**raw.get("agent", {})),
-    )
+        config = Config()
+    else:
+        raw = yaml.safe_load(CONFIG_PATH.read_text()) or {}
+        config = Config(
+            daemon=DaemonConfig(**raw.get("daemon", {})),
+            quota=QuotaConfig(**raw.get("quota", {})),
+            scheduling=SchedulingConfig(**raw.get("scheduling", {})),
+            agent=AgentConfig(**raw.get("agent", {})),
+        )
+    config.agent.claude_binary = _resolve_claude_binary(config.agent.claude_binary)
+    return config
 
 
 def ensure_dirs() -> None:
